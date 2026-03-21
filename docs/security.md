@@ -194,6 +194,7 @@ Every received packet requires ML-KEM decapsulation + AES-256-GCM decryption bef
 2. **Size filter** -- packets smaller than 1118 bytes (minimum ML-KEM-768 packet) or larger than 8192 bytes are dropped **before** any cryptographic work.
 3. **No response** -- the server never replies, so attackers get no feedback about whether packets are reaching the correct port.
 4. **No state before authentication** -- nothing is stored for a packet until it is authenticated.
+5. **Concurrency limit** -- the server limits how many knocks it processes at once and drops the rest with a warning log.
 
 For deployments facing sustained high-volume attacks, combine dynamic port rotation with upstream network-level filtering (cloud firewall rules, ISP null-routing, or kernel-level rate limiting via `iptables -m hashlimit`).
 
