@@ -247,8 +247,8 @@ go test ./... -run=^Fuzz
 ./build.sh -testsmoke     # end-to-end smoke tests
 ```
 
-All test modes route temporary files through `$TMPDIR/spk/` (Linux/macOS) or
-`%TEMP%\spk\` (Windows) and remove that directory after the test run completes.
+All test modes except `-testscripts` keep temporary files in a `spk_*` folder under
+`$TMPDIR` (Linux/macOS) or `%TEMP%` (Windows), removed when the run ends.
 
 ## Continuous Integration
 
@@ -256,18 +256,19 @@ The project uses three GitHub Actions workflows. For build and release workflow 
 
 ### CI Workflow (`.github/workflows/ci.yml`)
 
-Runs on every push and pull request to `main`/`master`.
+Runs on pushes and pull requests to `main`, `master` and `dev`, or by hand.
 
 | Job | Platform(s) | Description |
 |---|---|---|
-| **smoke-tests** | Ubuntu, Windows, macOS | End-to-end smoke tests (UDP mode; no elevated privileges needed) |
-| **unit-tests** | Ubuntu, Windows, macOS | Unit + integration tests (`./...`) |
+| **smoke-linux** / **smoke-macos** / **smoke-windows** | Ubuntu, macOS, Windows | Smoke tests (tag: `testsmoke`) |
+| **test** | Ubuntu, Windows, macOS | Unit + integration tests (`./...`) |
 | **fuzz-seed-corpus** | Ubuntu | All Fuzz* targets run against their seed corpuses (no mutation) |
 | **fuzz-mutation** | Ubuntu | Each Fuzz* target run with mutation for 10s; fails on new crashes |
-| **coverage** | Ubuntu | Same tests as unit-tests with `-coverprofile`; artifact uploaded to Codecov |
-| **sniffer-tests-linux** | Ubuntu | Sniffer tests with libpcap + AF_PACKET (requires sudo) |
-| **sniffer-tests-windows** | Windows | Non-pcap sniffer tests (Npcap unavailable in CI) |
-| **sniffer-tests-macos** | macOS | Sniffer tests with built-in libpcap (requires sudo) |
+| **coverage** | Ubuntu | Same tests as **test** with `-coverprofile`; artifact uploaded to Codecov |
+| **sniffer-linux** | Ubuntu | Sniffer tests with libpcap + AF_PACKET (requires sudo) |
+| **sniffer-windows** | Windows | Non-pcap sniffer tests (Npcap unavailable in CI) |
+| **sniffer-macos** | macOS | Sniffer tests with built-in libpcap (requires sudo) |
+| **cross-compile** | Ubuntu | `build.sh -all -nopcap`; skipped on pushes, which build.yml covers |
 | **lint** | Ubuntu | `go vet`, `gofmt`, `ineffassign`, `misspell`, **gocognit** |
 | **govulncheck** | Ubuntu | Vulnerability scanning (informational, non-blocking) |
 

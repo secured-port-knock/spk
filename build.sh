@@ -10,11 +10,16 @@
 #   spk_<VERSION>-<OS>-<ARCH>[.exe]    (no pcap support)
 set -e
 
+# Work from the project's own folder, so git, go, build/ and -clean all act on
+# this tree whatever folder the script is called from. CDPATH is cleared so a
+# relative path cannot resolve somewhere else.
+CDPATH= cd -- "$(dirname -- "$0")"
+
 BINARY="spk"
 COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "dev")
 
 # Read base version from version/version_base.txt (env VERSION overrides)
-VERSION_BASE_FILE="$(dirname "$0")/version/version_base.txt"
+VERSION_BASE_FILE="version/version_base.txt"
 if [ -z "${VERSION}" ] && [ -f "${VERSION_BASE_FILE}" ]; then
   VERSION=$(head -1 "${VERSION_BASE_FILE}" 2>/dev/null | tr -cd '0-9.')
 fi
@@ -22,7 +27,7 @@ VERSION="${VERSION:-1.0.0}"
 
 # Auto-increment build number (or use BUILD_NUMBER env var to pin an exact value)
 # When BUILD_NUMBER is set externally, the file is NOT written -- callers manage versioning.
-BUILD_NUMBER_FILE="$(dirname "$0")/version/build_number.txt"
+BUILD_NUMBER_FILE="version/build_number.txt"
 SKIP_BUILD_NUMBER_BUMP=false
 if [ -n "${BUILD_NUMBER}" ]; then
   SKIP_BUILD_NUMBER_BUMP=true
@@ -39,7 +44,6 @@ BUILD_NUMBER=$(printf '%s' "${BUILD_NUMBER}" | tr -cd '0-9')
 BUILD_NUMBER=$((10#${BUILD_NUMBER:-0}))
 MODULE="github.com/secured-port-knock/spk/internal/app"
 FULL_VERSION="${VERSION}.${BUILD_NUMBER}"
-LDFLAGS="-X ${MODULE}.version=${VERSION} -X ${MODULE}.commit=${COMMIT} -X ${MODULE}.buildNumber=${BUILD_NUMBER} -s -w"
 BUILD_DIR="build"
 
 # take_build_number is called only once a build is actually going to happen.
@@ -61,7 +65,9 @@ take_build_number() {
     flock -x 200
     _cur=$(head -1 "${BUILD_NUMBER_FILE}" 2>/dev/null | tr -cd '0-9')
     _cur=$((10#${_cur:-0}))
-    printf '%s\n' "$((_cur + 1))" > "${BUILD_NUMBER_FILE}"
+    # Errors are hidden in here, so a failed write leaves the number to the
+    # plain write below, which reports it and ends the script.
+    printf '%s\n' "$((_cur + 1))" > "${BUILD_NUMBER_FILE}" || exit 1
     printf '%s' "${_cur}"
   } 2>/dev/null ) || taken=""
   if [ -n "${taken}" ]; then
@@ -69,8 +75,6 @@ take_build_number() {
   else
     printf '%s\n' "$((BUILD_NUMBER + 1))" > "${BUILD_NUMBER_FILE}"
   fi
-  FULL_VERSION="${VERSION}.${BUILD_NUMBER}"
-  LDFLAGS="-X ${MODULE}.version=${VERSION} -X ${MODULE}.commit=${COMMIT} -X ${MODULE}.buildNumber=${BUILD_NUMBER} -s -w"
 }
 
 echo "SPK Build Script"
@@ -85,17 +89,17 @@ BUILD_LINUX=false
 BUILD_DARWIN=false
 INCLUDE_AMD64=false
 INCLUDE_ARM64=false
+BUILD_NATIVE=false
 RUN_TEST=false
 RUN_TESTALL=false
-RUN_SNIFFER_TEST=false
-RUN_SCRIPTS=false
 RUN_INTEGRATION=false
 RUN_E2E=false
-BUILD_NATIVE=false
-RUN_TESTSMOKE=false
+RUN_SMOKE=false
+RUN_SCRIPTS=false
+RUN_SNIFFER_TEST=false
+DISABLE_PCAP=false
 RUN_COVERAGE=false
 RUN_CLEAN=false
-DISABLE_PCAP=false
 BUILD_DEB=false
 BUILD_RPM=false
 HAS_PLATFORM=false
@@ -115,11 +119,11 @@ Targets:
 Actions:
   -test          unit tests + fuzz seed corpus (excluding sniffer)
   -integration   integration tests
-  -teste2e       end-to-end tests (none in this project; see -testsmoke)
-  -testsmoke     end-to-end smoke tests
+  -teste2e       end-to-end tests (none in this project)
+  -testsmoke     smoke tests
   -testscripts   the build scripts, against a copy of the tree
   -testsniffer   sniffer hardware tests (requires libpcap/Npcap)
-  -testall       every suite above, in order
+  -testall       smoke, unit, fuzz seed corpus and sniffer tests
   -coverage      unit tests with an HTML coverage report
   -clean         remove build artifacts
   -deb -rpm      package linux builds (combine with -linux or -all)
@@ -146,48 +150,81 @@ for arg in "$@"; do
     -testall)      RUN_TESTALL=true ;;
     -integration)  RUN_INTEGRATION=true ;;
     -teste2e)      RUN_E2E=true ;;
-    -testsmoke)    RUN_TESTSMOKE=true ;;
+    -testsmoke)    RUN_SMOKE=true ;;
     -testscripts)  RUN_SCRIPTS=true ;;
     # -testSniffer is the old spelling; every other flag is lower case.
     -testsniffer|-testSniffer) RUN_SNIFFER_TEST=true ;;
+    -nopcap)       DISABLE_PCAP=true ;;
     -coverage)     RUN_COVERAGE=true ;;
     -clean)        RUN_CLEAN=true ;;
-    -nopcap)       DISABLE_PCAP=true ;;
     -deb)          BUILD_DEB=true ;;
     -rpm)          BUILD_RPM=true ;;
     *)             echo "Unknown argument: $arg"; echo ""; usage; exit 1 ;;
   esac
 done
 
-# Helper: create $TMPDIR/spk and override TMPDIR in the current shell.
-# The original TMPDIR is saved in _SPK_SAVED_TMPDIR so that spk_test_tmp_exit
-# can restore it.  Call directly -- NOT with $(...) -- to avoid a subshell
-# that would prevent the export from reaching the parent shell.
-# Usage: spk_test_tmp_enter
-_SPK_SAVED_TMPDIR=""
-spk_test_tmp_enter() {
-  _SPK_SAVED_TMPDIR="${TMPDIR:-/tmp}"
-  # Strip trailing slash: on macOS TMPDIR is typically set to a path ending
-  # with '/' (e.g. /var/folders/.../T/).  Appending /spk without stripping it
-  # produces a double-slash path that os.TempDir() returns verbatim (Go does
-  # not clean it), causing string-equality comparisons in tests to fail because
-  # the production code passes paths through filepath.Clean internally.
-  _SPK_SAVED_TMPDIR="${_SPK_SAVED_TMPDIR%/}"
-  local spk_tmp="${_SPK_SAVED_TMPDIR}/spk"
-  mkdir -p "${spk_tmp}"
-  export TMPDIR="${spk_tmp}"
+# -- Test helpers -----------------------------------------------------
+#
+# Suites run under a temp folder of their own, so a crashed test cannot leave
+# files in the system temp directory. The trap removes it however the script
+# ends. Call these directly -- NOT with $(...) -- so the exports reach this shell.
+TEST_TMP=""
+test_tmp_enter() {
+  SAVED_TMPDIR="${TMPDIR:-}"
+  SAVED_TMP="${TMP:-}"
+  SAVED_TEMP="${TEMP:-}"
+  local base="${TMPDIR:-/tmp}"
+  # Strip a trailing slash: macOS sets TMPDIR with one, and appending would
+  # produce a double slash that Go returns verbatim from os.TempDir().
+  TEST_TMP=$(mktemp -d "${base%/}/${BINARY}_XXXXXX")
+  export TMPDIR="${TEST_TMP}" TMP="${TEST_TMP}" TEMP="${TEST_TMP}"
 }
 
-# Helper: restore TMPDIR and remove $TMPDIR/spk.
-# Usage: spk_test_tmp_exit
-spk_test_tmp_exit() {
-  local spk_tmp="${_SPK_SAVED_TMPDIR}/spk"
-  export TMPDIR="${_SPK_SAVED_TMPDIR}"
-  rm -rf "${spk_tmp}" 2>/dev/null || true
+test_tmp_exit() {
+  [ -n "${TEST_TMP}" ] || return 0
+  export TMPDIR="${SAVED_TMPDIR}" TMP="${SAVED_TMP}" TEMP="${SAVED_TEMP}"
+  rm -rf "${TEST_TMP}" 2>/dev/null || true
+  TEST_TMP=""
+}
+trap test_tmp_exit EXIT
+
+# run_suite <label> <command...> -- run one suite, and end the script if it
+# fails.
+run_suite() {
+  local label="$1"; shift
+  echo ""
+  echo "${label}..."
+  if ! "$@"; then
+    echo "${label} failed"
+    exit 1
+  fi
 }
 
-if $RUN_TESTSMOKE; then
-  echo "Running end-to-end smoke tests (tag: testsmoke)..."
+# run_single <label> <command...> -- an action that is one suite and no more.
+run_single() {
+  test_tmp_enter
+  run_suite "$@"
+  echo ""
+  echo "$1 passed."
+  exit 0
+}
+
+$RUN_E2E && no_suite "end-to-end"
+
+if $RUN_TEST; then
+  echo "Sniffer tests are not included -- use -testsniffer for those."
+  PACKAGES=$(go list -buildvcs=false ./... | grep -v '/sniffer$')
+  test_tmp_enter
+  run_suite "[1/2] Unit tests" go test -buildvcs=false -count=1 ${PACKAGES}
+  run_suite "[2/2] Fuzz seed corpus" go test -buildvcs=false -count=1 -run '^Fuzz' ${PACKAGES}
+  echo ""
+  echo "All tests passed."
+  exit 0
+fi
+
+$RUN_INTEGRATION && run_single "Integration tests" go test -buildvcs=false -count=1 -timeout 300s ./tests/integration/
+
+if $RUN_SMOKE; then
   # Use sudo -E when not already root so pcap/afpacket smoke tests run.
   # -E preserves GOPATH, TMPDIR, and the module cache for the internal
   # go build call inside TestMain. Tests skip gracefully without root.
@@ -195,63 +232,22 @@ if $RUN_TESTSMOKE; then
   if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
     SMOKE_RUNNER="sudo -E"
   fi
-  spk_test_tmp_enter
-  if ! ${SMOKE_RUNNER} go test -buildvcs=false -count=1 -timeout 300s -tags testsmoke ./tests/smoke/; then
-    spk_test_tmp_exit
-    exit 1
-  fi
-  spk_test_tmp_exit
-  exit 0
-fi
-
-$RUN_E2E && no_suite "end-to-end"
-
-if $RUN_INTEGRATION; then
-  echo "Running integration tests..."
-  spk_test_tmp_enter
-  if ! go test -buildvcs=false -count=1 -timeout 300s ./tests/integration/; then
-    spk_test_tmp_exit
-    echo "Integration tests failed"
-    exit 1
-  fi
-  spk_test_tmp_exit
-  echo "Integration tests passed."
-  exit 0
+  run_single "Smoke tests" ${SMOKE_RUNNER} go test -buildvcs=false -count=1 -timeout 300s -tags testsmoke ./tests/smoke/
 fi
 
 if $RUN_SCRIPTS; then
-  echo "Running build script tests..."
-  # No TMPDIR redirection here: the suite controls TMPDIR itself so it can
-  # check that the generated nfpm config does not outlive a run.
-  go test -tags scripts -count=1 -timeout 900s ./tests/scripts/ || { echo "Build script tests failed"; exit 1; }
-  echo "Build script tests passed."
-  exit 0
-fi
-
-if $RUN_TEST; then
-  echo "Running unit tests + fuzz seed corpus (excluding sniffer -- use -testSniffer for those)..."
-  PACKAGES=$(go list -buildvcs=false ./... | grep -v '/sniffer$')
-  spk_test_tmp_enter
-  if ! go test -buildvcs=false -count=1 ${PACKAGES}; then
-    spk_test_tmp_exit
-    echo "Tests failed!"
-    exit 1
-  fi
+  # No temp folder here: the suite controls TMPDIR itself so it can check that
+  # the generated nfpm config does not outlive a run.
+  run_suite "Build script tests" go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
   echo ""
-  echo "Running fuzz seed corpus..."
-  if ! go test -buildvcs=false -count=1 -run "^Fuzz" ${PACKAGES}; then
-    spk_test_tmp_exit
-    echo "Fuzz seed corpus tests failed!"
-    exit 1
-  fi
-  spk_test_tmp_exit
+  echo "Build script tests passed."
   exit 0
 fi
 
 if $RUN_TESTALL; then
   echo "Running all tests (smoke, unit+integration, fuzz, sniffer)..."
   echo ""
-  spk_test_tmp_enter
+  test_tmp_enter
   FAILED=false
 
   # Phase 1: smoke tests (requires SPK binary subprocess)
@@ -321,7 +317,7 @@ if $RUN_TESTALL; then
     fi
   fi
 
-  spk_test_tmp_exit
+  test_tmp_exit
   if $FAILED; then
     echo ""
     echo "One or more test phases failed."
@@ -332,7 +328,7 @@ if $RUN_TESTALL; then
   exit 0
 fi
 
-# -testSniffer: verify pcap/sniffer library presence, then run hardware tests.
+# -testsniffer: verify pcap/sniffer library presence, then run hardware tests.
 if $RUN_SNIFFER_TEST; then
   OS="$(uname -s 2>/dev/null || echo Windows)"
   echo "Running sniffer tests on ${OS}..."
@@ -353,18 +349,18 @@ if $RUN_SNIFFER_TEST; then
 
   if ! $SNIFFER_OK; then
     echo ""
-    echo "Sniffer tests require the pcap library. Install it and re-run -testSniffer."
+    echo "Sniffer tests require the pcap library. Install it and re-run -testsniffer."
     exit 1
   fi
 
-  spk_test_tmp_enter
+  test_tmp_enter
 
   # Build the sniffer test binary first (verifies it compiles on this platform).
   # Use ${TMPDIR:-/tmp} as a fallback in case TMPDIR is unexpectedly unset.
   echo "Building sniffer test binary..."
   SNIFFER_BIN="${TMPDIR:-/tmp}/spk_sniffer_test"
   if ! go test -buildvcs=false -c -o "${SNIFFER_BIN}" ./internal/sniffer/ 2>&1; then
-    spk_test_tmp_exit
+    test_tmp_exit
     echo "ERROR: sniffer test binary failed to compile."
     exit 1
   fi
@@ -375,38 +371,34 @@ if $RUN_SNIFFER_TEST; then
   if [ "${OS}" = "Linux" ]; then
     echo "Running Linux sniffer tests (pcap + AF_PACKET)..."
     if ! sudo -E go test -buildvcs=false -count=1 -timeout 120s ./internal/sniffer/ -run "TestPcap|TestAFPacket|TestSniffer"; then
-      spk_test_tmp_exit
+      test_tmp_exit
       echo "ERROR: Sniffer tests failed."
       exit 1
     fi
   elif [ "${OS}" = "Darwin" ]; then
     echo "Running macOS sniffer tests (pcap)..."
     if ! sudo -E go test -buildvcs=false -count=1 -timeout 120s ./internal/sniffer/ -run "TestPcap|TestSniffer"; then
-      spk_test_tmp_exit
+      test_tmp_exit
       echo "ERROR: Sniffer tests failed."
       exit 1
     fi
   else
     echo "Running sniffer tests (all backends)..."
     if ! go test -buildvcs=false -count=1 -timeout 120s ./internal/sniffer/ -run "TestPcap|TestAFPacket|TestWinDivert|TestSniffer"; then
-      spk_test_tmp_exit
+      test_tmp_exit
       echo "ERROR: Sniffer tests failed."
       exit 1
     fi
   fi
-  spk_test_tmp_exit
+  test_tmp_exit
   exit 0
 fi
 
 if $RUN_COVERAGE; then
-  echo "Running tests with coverage (excluding sniffer -- use -testSniffer for those)..."
+  echo "Sniffer tests are not included -- use -testsniffer for those."
   PACKAGES=$(go list -buildvcs=false ./... | grep -v '/sniffer$')
-  spk_test_tmp_enter
-  if ! go test -buildvcs=false ${PACKAGES} -coverprofile=coverage.out; then
-    spk_test_tmp_exit
-    exit 1
-  fi
-  spk_test_tmp_exit
+  test_tmp_enter
+  run_suite "Tests with coverage" go test -buildvcs=false ${PACKAGES} -coverprofile=coverage.out
   go tool cover -html=coverage.out -o coverage.html
   echo "Coverage report: coverage.html"
   exit 0
@@ -438,28 +430,26 @@ if $BUILD_NATIVE; then
   esac
 fi
 
-# Default: build linux + windows amd64
-if ! $HAS_PLATFORM; then
+# Default: linux + windows, amd64. A platform with no architecture means every
+# architecture, and an architecture with no platform means every platform.
+if ! $HAS_PLATFORM && ! $HAS_ARCH; then
   BUILD_LINUX=true
   BUILD_WINDOWS=true
-fi
-
-if $BUILD_NATIVE; then
-  : # already resolved above; do not widen the selection
-elif $HAS_PLATFORM && ! $HAS_ARCH; then
   INCLUDE_AMD64=true
-  INCLUDE_ARM64=true
-elif $HAS_ARCH && ! $HAS_PLATFORM; then
+elif ! $HAS_PLATFORM; then
   BUILD_WINDOWS=true
   BUILD_LINUX=true
   BUILD_DARWIN=true
-elif ! $HAS_PLATFORM && ! $HAS_ARCH; then
+elif ! $HAS_ARCH; then
   INCLUDE_AMD64=true
+  INCLUDE_ARM64=true
 fi
 
 # A build is definitely happening now, so take the build number and leave the
 # next one in the file.
 take_build_number
+FULL_VERSION="${VERSION}.${BUILD_NUMBER}"
+LDFLAGS="-X ${MODULE}.version=${VERSION} -X ${MODULE}.commit=${COMMIT} -X ${MODULE}.buildNumber=${BUILD_NUMBER} -s -w"
 
 # Wipe build directory
 rm -rf "${BUILD_DIR}"
@@ -521,28 +511,26 @@ find_nfpm() {
   return 1
 }
 
-# Check for nfpm (needed for -deb / -rpm packaging)
-NFPM_AVAILABLE=false
-NFPM_BIN=""
-if NFPM_BIN=$(find_nfpm); then
-  NFPM_AVAILABLE=true
-  echo "nfpm: found (${NFPM_BIN})"
-elif $BUILD_DEB || $BUILD_RPM; then
-  echo "nfpm: not found -- auto-installing..."
-  # The install's own output is kept: when it fails, the reason has to be on
-  # the screen, and under set -e a silenced failure would end the script with
-  # nothing to explain it.
-  if ! go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest; then
-    echo "ERROR: nfpm auto-install failed"
-    echo "  Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest"
-    exit 1
+# nfpm is needed only for -deb / -rpm packaging
+if $BUILD_DEB || $BUILD_RPM; then
+  if NFPM_BIN=$(find_nfpm); then
+    echo "nfpm: found (${NFPM_BIN})"
+  else
+    echo "nfpm: not found -- auto-installing..."
+    # The install's own output is kept: when it fails, the reason has to be on
+    # the screen, and under set -e a silenced failure would end the script with
+    # nothing to explain it.
+    if ! go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest; then
+      echo "ERROR: nfpm auto-install failed"
+      echo "  Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest"
+      exit 1
+    fi
+    if ! NFPM_BIN=$(find_nfpm); then
+      echo "ERROR: nfpm was installed but cannot be found in GOBIN or on PATH"
+      exit 1
+    fi
+    echo "nfpm: installed (${NFPM_BIN})"
   fi
-  if ! NFPM_BIN=$(find_nfpm); then
-    echo "ERROR: nfpm was installed but cannot be found in GOBIN or on PATH"
-    exit 1
-  fi
-  NFPM_AVAILABLE=true
-  echo "nfpm: installed (${NFPM_BIN})"
 fi
 echo ""
 
@@ -560,6 +548,9 @@ zig_target_triple() {
   esac
 }
 
+# Linux binaries built by this run, as "<goarch>:<path>", for packaging.
+LINUX_BUILT=()
+
 # Build helper: build_one <goos> <goarch> <ext> <subdir> <pcap:1|0> <cc_override>
 build_one() {
   local goos="$1" goarch="$2" ext="$3" subdir="$4" pcap="$5" cc="$6"
@@ -571,7 +562,6 @@ build_one() {
   local output="${outdir}/${BINARY}_${ver_suffix}-${goos}-${goarch}${ext}"
 
   local cgo_enabled="0"
-  local extra_ldflags=""
 
   if [ "$pcap" = "1" ]; then
     if [ "$goos" = "windows" ]; then
@@ -586,15 +576,19 @@ build_one() {
     echo "  Building ${output}..."
   fi
 
-  local ldflags="${LDFLAGS}${extra_ldflags}"
-
   # Use subshell so env changes do not leak. Export CC with proper quoting
   # to avoid word-split issues with values like "zig cc -target x86_64-linux-gnu".
   if (
     export GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED="${cgo_enabled}"
     if [ -n "$cc" ]; then export CC="$cc"; fi
-    go build -buildvcs=false -trimpath -ldflags "${ldflags}" -o "${output}" ./
+    go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o "${output}" ./
   ); then
+    local size
+    size=$(stat -f%z "${output}" 2>/dev/null || stat -c%s "${output}" 2>/dev/null || echo 0)
+    echo "    -> ${size} bytes"
+    if [ "${goos}" = "linux" ]; then
+      LINUX_BUILT+=("${goarch}:${output}")
+    fi
     return 0
   else
     echo "    FAILED: ${output}"
@@ -687,7 +681,7 @@ package_nfpm() {
   local tmp_yaml
   tmp_yaml=$(mktemp "${TMPDIR:-/tmp}/nfpm_XXXXXX") || return 1
   cat > "$tmp_yaml" <<NFPMEOF
-name: spk
+name: ${BINARY}
 arch: ${pkg_arch}
 version: ${FULL_VERSION}
 maintainer: "Jack L. (Cpt-JackL) <https://jack-l.com>"
@@ -696,7 +690,7 @@ homepage: "https://github.com/secured-port-knock/spk"
 license: MIT
 contents:
   - src: ${binary_path}
-    dst: /usr/bin/spk
+    dst: /usr/bin/${BINARY}
     file_info:
       mode: 0755
 NFPMEOF
@@ -713,26 +707,16 @@ NFPMEOF
   echo "    -> ${size} bytes"
 }
 
-if $NFPM_AVAILABLE && ($BUILD_DEB || $BUILD_RPM); then
+if $BUILD_DEB || $BUILD_RPM; then
   echo ""
   echo "Packaging Linux binaries..."
 
-  for bin in "${BUILD_DIR}"/linux/spk_*; do
-    [ -f "$bin" ] || continue
-    # Skip packages themselves
-    case "$bin" in *.deb|*.rpm) continue ;; esac
-
-    # Extract arch from filename: spk_1.0.0.52p-linux-amd64
-    arch=""
-    case "$bin" in
-      *-linux-amd64*) arch="amd64" ;;
-      *-linux-arm64*) arch="arm64" ;;
-    esac
-    [ -z "$arch" ] && continue
-
-    # A package that failed to build ends the run, as a failed compile does:
-    # the release ships whatever is in build/linux, and "Build complete" must
-    # not be printed over a missing file.
+  # A package that failed to build ends the run, as a failed compile does: the
+  # release ships whatever is in build/linux, and "Build complete" must not be
+  # printed over a missing file.
+  for item in "${LINUX_BUILT[@]}"; do
+    arch="${item%%:*}"
+    bin="${item#*:}"
     if $BUILD_DEB; then
       package_nfpm "$bin" "$arch" "deb" || exit 1
     fi

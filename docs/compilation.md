@@ -65,10 +65,10 @@ All three scripts accept the same flags. Run the one for your OS:
 | `-deb` / `-rpm` | Package linux builds as .deb/.rpm (combine with `-linux`) |
 | `-test` | Run unit tests + fuzz seed corpus (excluding sniffer) |
 | `-integration` | Run integration tests |
-| `-testsmoke` | Run end-to-end smoke tests (builds a binary) |
+| `-testsmoke` | Run smoke tests (builds a binary) |
 | `-testscripts` | Run the build scripts against a copy of the tree (slow) |
 | `-testsniffer` | Run sniffer hardware tests (requires libpcap/Npcap) |
-| `-testall` | Run every suite above in order |
+| `-testall` | Run the smoke, unit, fuzz seed corpus and sniffer tests |
 | `-coverage` | Run unit tests with an HTML coverage report |
 | `-clean` | Remove build artifacts |
 
@@ -78,8 +78,9 @@ For a quick local build, `./build.sh -native` produces just this machine's
 binary under `build/<os>/`. Add `-nopcap` to skip the CGO path.
 
 > [!NOTE]
-> With no flags, all three scripts build windows/amd64 + linux/amd64. Darwin is
-> always opt-in (`-darwin`, `-native` on a Mac, or `-all`). See
+> With no flags, all three scripts build windows/amd64 + linux/amd64. A platform
+> flag alone builds both architectures, and an architecture flag alone builds all
+> three platforms, darwin included. See
 > [Build Toolchain Priority](#build-toolchain-priority) for how pcap support is
 > decided per target.
 
@@ -89,7 +90,12 @@ across every project in this family.
 
 ## Build Versioning
 
-The base version is stored in `version/version_base.txt` (e.g. `1.0.0`) and the build number in `version/build_number.txt`. Build scripts read the base version from the file and auto-increment the build number on each build. The full version format is `<BASE>.<BUILD>` (e.g. `1.0.0.1000`) and is injected via linker flags.
+The full version format is `<BASE>.<BUILD>` (e.g. `1.0.0.1000`) and is injected via linker flags.
+
+- `version/version_base.txt` holds the base semantic version (e.g. `1.0.0`).
+- `version/build_number.txt` holds the number the next build or release takes.
+  With 1006 in the file, the build is `1.0.0.1006` and the file becomes 1007.
+  Test and clean actions take no number.
 
 Pcap-capable file**names** append `p` (e.g. `spk_1.0.0.1000p-linux-amd64`). The `--version` flag shows a human-readable form:
 
@@ -262,7 +268,7 @@ The CI workflow (`.github/workflows/ci.yml`) is documented in [testing.md](testi
 
 ### Build Workflow (`.github/workflows/build.yml`)
 
-Runs automatically on every push and pull request. Verifies build script correctness across all platforms and architectures, both with and without zig.
+Runs on pushes to `main`, `master` and `dev`, or by hand. Verifies build script correctness across all platforms and architectures, both with and without zig, and checks the contents of the Linux packages.
 
 | Job | Runner | Description |
 |---|---|---|
@@ -305,25 +311,29 @@ Binary filenames still embed the full four-part version (e.g. `spk_1.0.2.1044p-l
 |---|---|---|
 | `release_type` | Yes | `beta` (tagged as pre-release) or `release` |
 | `version` | No | Base version override (defaults to `version/version_base.txt`) |
-| `build_number` | No | Build number override (defaults to current + 1) |
+| `build_number` | No | Build number override (defaults to the number in `version/build_number.txt`) |
 | `release_description` | No | Release notes (can be edited later on GitHub) |
 
 **Jobs:**
 
 | Job | Runner | Description |
 |---|---|---|
-| **ci-tests** | Ubuntu, Windows, macOS | Unit + integration tests; fail-fast |
+| **ci-tests** | Ubuntu, Windows, macOS | Full test suite (`-testall`) |
 | **resolve-version** | ubuntu-latest | Reads `version/` files, applies user overrides, emits version outputs |
-| **build-linux** | ubuntu-latest | `build.sh -linux -deb -rpm` -- amd64 pcap (gcc), arm64 pcap (zig) |
+| **build-linux** | ubuntu-latest | `build.sh -linux -deb -rpm` -- amd64 pcap (gcc), arm64 pcap (zig); checks the package contents |
 | **build-windows** | windows-latest | `build.ps1 -windows` -- amd64/arm64 always pcap (pure Go) |
 | **build-macos-arm64** | macos-latest (arm64) | `build.sh -darwin -arm64` -- arm64 pcap (native clang) |
 | **build-macos-amd64** | macos-##-intel (amd64) | `build.sh -darwin -amd64` -- amd64 pcap (native Intel clang) |
 | **publish** | ubuntu-latest | Collects artifacts, verifies pcap, commits version files, creates GitHub Release |
+| **cleanup** | ubuntu-latest | Deletes intermediate build artifacts unless `KEEP_ARTIFACTS` is `"true"` |
+
+Only `publish` can write to the repository. A `version` that is not three numbers,
+or a `build_number` that is not a whole number, stops the release.
 
 **Steps:**
-1. Runs CI tests on all three platforms -- fails fast on any error
+1. Runs the full test suite on all three platforms
 2. Resolves version and build number from `version/` files, applying any user overrides
 3. Builds 10 release artifacts using the build scripts above and verifies a pcap binary exists for every platform/arch
 4. Commits the updated `version/` files, computes SHA256 checksums, and creates a GitHub Release with all files attached
 
-If any build fails, the workflow aborts -- no version files are modified and no release is created.
+If any test or build fails, the workflow aborts -- no version files are modified and no release is created.

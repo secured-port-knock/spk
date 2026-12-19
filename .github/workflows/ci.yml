@@ -1,13 +1,12 @@
 # Copyright (c) 2024-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 # SPDX-License-Identifier: MIT
 name: CI
-run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
   workflow_dispatch:
 
 permissions:
@@ -30,9 +29,8 @@ jobs:
     name: Smoke Tests (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -53,9 +51,8 @@ jobs:
     name: Smoke Tests (macOS)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -75,9 +72,8 @@ jobs:
     name: Smoke Tests (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -117,9 +113,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -137,9 +132,8 @@ jobs:
     name: Fuzz Seed Corpus
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -162,9 +156,8 @@ jobs:
     name: Fuzz Mutation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -214,9 +207,8 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -226,13 +218,13 @@ jobs:
 
       - name: Upload coverage artifact
         if: env.KEEP_ARTIFACTS == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage-report
           path: coverage.out
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7.1.1
         with:
           files: ./coverage.out
           fail_ci_if_error: false
@@ -243,9 +235,8 @@ jobs:
   sniffer-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -270,9 +261,8 @@ jobs:
   sniffer-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -305,9 +295,8 @@ jobs:
   sniffer-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -316,27 +305,53 @@ jobs:
         run: sudo go test -buildvcs=false -v -count=1 -timeout 180s ./internal/sniffer/
 
   # ---------------------------------------------------------------
-  # Lint
+  # Cross-compile every release target
+  # ---------------------------------------------------------------
+  cross-compile:
+    name: Cross-compile
+    # build.yml already does this on a push; it does not run on pull requests.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build every target
+        # Invoked through bash so the job does not depend on the executable bit
+        # surviving however the tree reached the runner.
+        run: bash ./build.sh -all -nopcap
+
+  # ---------------------------------------------------------------
+  # Lint: vet, format, ineffectual assignments, spelling, complexity
   # ---------------------------------------------------------------
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Vet
         run: |
-          go vet -buildvcs=false ./...
-          go vet -buildvcs=false -tags scripts ./tests/scripts/
+          go vet ./...
+          go vet -tags testsmoke ./tests/smoke/
+          go vet -tags scripts ./tests/scripts/
 
       - name: Format check
+        shell: bash
         run: |
-          gofmt -l .
-          test -z "$(gofmt -l .)"
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Install linters
         run: |
@@ -351,10 +366,16 @@ jobs:
         run: misspell -error .
 
       - name: Cognitive complexity
+        shell: bash
         run: |
-          # Check production code only (exclude _test.go files) at threshold 25.
-          # Test helpers and table-driven tests are exempt from this limit.
-          gocognit -over 25 -ignore '_test\.go' ./internal/
+          # Production code only (test helpers and table-driven tests are exempt)
+          # at threshold 25. gocognit exits zero either way, so its output decides.
+          report=$(gocognit -over 25 -ignore '_test\.go' ./internal/)
+          if [ -n "$report" ]; then
+            echo "::error::These functions exceed a cognitive complexity of 25:"
+            echo "$report"
+            exit 1
+          fi
 
   # ---------------------------------------------------------------
   # Vulnerability check (informational -- does not block CI)
@@ -363,9 +384,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true

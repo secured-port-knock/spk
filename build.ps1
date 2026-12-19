@@ -50,11 +50,11 @@ Targets:
 Actions:
   -test          unit tests + fuzz seed corpus (excluding sniffer)
   -integration   integration tests
-  -teste2e       end-to-end tests (none in this project; see -testsmoke)
-  -testsmoke     end-to-end smoke tests
+  -teste2e       end-to-end tests (none in this project)
+  -testsmoke     smoke tests
   -testscripts   the build scripts, against a copy of the tree
   -testsniffer   sniffer hardware tests (requires libpcap/Npcap)
-  -testall       every suite above, in order
+  -testall       smoke, unit, fuzz seed corpus and sniffer tests
   -coverage      unit tests with an HTML coverage report
   -clean         remove build artifacts
   -deb -rpm      package linux builds (combine with -linux or -all)
@@ -70,45 +70,67 @@ if ($Rest) {
 
 $Binary = "spk"
 
-# Outside a git checkout (a source tarball, or the copy the script tests build
-# in) git writes to stderr. Errors are tolerated explicitly here so the lookup
-# stays harmless if this script ever adopts $ErrorActionPreference = "Stop",
-# under which a bare stderr write would end the run before it started.
-$Commit = ""
-$prevErrorAction = $ErrorActionPreference
+# Put back by the finally block at the end, whichever way the script ends.
+$savedEnv = @{}
+foreach ($name in "TEMP", "TMP", "GOOS", "GOARCH", "CGO_ENABLED", "CC", "CGO_CFLAGS", "CGO_LDFLAGS") {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+$TestTmp = ""
+
+# Exit-TestTmp restores TEMP/TMP and removes the test temp folder, if any.
+function Exit-TestTmp {
+    if (-not $script:TestTmp) { return }
+    $env:TEMP = $savedEnv["TEMP"]
+    $env:TMP  = $savedEnv["TMP"]
+    Remove-Item $script:TestTmp -Recurse -Force -ErrorAction SilentlyContinue
+    $script:TestTmp = ""
+}
+
+# Work from the project's own folder, so git, go, build/ and -clean all act on
+# this tree whatever folder the script is called from. The finally block at the
+# end of the file puts the caller back, whichever way the script ends. The body
+# is not indented, because a here-string has to close at the start of a line.
+Push-Location -LiteralPath $PSScriptRoot
+try {
+
+# A cmdlet that fails ends the run, through the catch block at the end. What a
+# native command writes to stderr does not; those are judged by exit code.
 $ErrorActionPreference = "Continue"
+$PSDefaultParameterValues = @{ "*:ErrorAction" = "Stop" }
+
+# "dev" outside a git checkout, or without git.
+$Commit = ""
 try { $Commit = (git rev-parse --short HEAD 2>$null) } catch { $Commit = "" }
-$ErrorActionPreference = $prevErrorAction
 if (-not $Commit) { $Commit = "dev" }
 
-# Read base version from version/version_base.txt
+# Read base version from version/version_base.txt (env VERSION overrides)
 $VersionBaseFile = Join-Path $PSScriptRoot "version\version_base.txt"
 if (Test-Path $VersionBaseFile) {
-    $Version = (Get-Content $VersionBaseFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
+    $Version = (Get-Content $VersionBaseFile -ErrorAction SilentlyContinue | Select-Object -First 1) -replace '[^0-9.]', ''
 }
-if (-not $Version) { $Version = "1.0.0" }
 if ($env:VERSION) { $Version = $env:VERSION }
+if (-not $Version) { $Version = "1.0.0" }
 
 # Auto-increment build number (or use BUILD_NUMBER env var to pin an exact value)
 # When $env:BUILD_NUMBER is set, the file is NOT written -- callers manage versioning.
 $BuildNumberFile = Join-Path $PSScriptRoot "version\build_number.txt"
-$SkipBuildNumberBump = $false
-if ($env:BUILD_NUMBER) {
-    # Only the digits count, and a value with none is 0, which is what build.sh
-    # does with the same input; "007" is 7 on both.
-    $rawEnv = $env:BUILD_NUMBER -replace '[^0-9]', ''
-    $BuildNumber = if ($rawEnv) { [int]$rawEnv } else { 0 }
-    $SkipBuildNumberBump = $true
-} else {
-    $BuildNumber = 0
-    if (Test-Path $BuildNumberFile) {
-        $raw = (Get-Content $BuildNumberFile -Raw -ErrorAction SilentlyContinue).Trim() -replace '[^0-9]', ''
-        if ($raw) { $BuildNumber = [int]$raw }
-    }
+
+# ConvertTo-BuildNumber keeps only the digits, and a value with none is 0, which
+# is what build.sh does with the same input; "007" is 7 on both.
+function ConvertTo-BuildNumber($text) {
+    $digits = "$text" -replace '[^0-9]', ''
+    if ($digits) { [int]$digits } else { 0 }
 }
+
+function Read-BuildNumber {
+    ConvertTo-BuildNumber (Get-Content $BuildNumberFile -TotalCount 1 -ErrorAction SilentlyContinue)
+}
+
+$SkipBuildNumberBump = [bool]$env:BUILD_NUMBER
+$BuildNumber = if ($SkipBuildNumberBump) { ConvertTo-BuildNumber $env:BUILD_NUMBER } else { Read-BuildNumber }
+
 $Module = "github.com/secured-port-knock/spk/internal/app"
 $FullVersion = "$Version.$BuildNumber"
-$LDFlags = "-X ${Module}.version=$Version -X ${Module}.commit=$Commit -X ${Module}.buildNumber=$BuildNumber"
 $BuildDir = "build"
 
 # Take-BuildNumber is called only once a build is actually going to happen.
@@ -117,27 +139,23 @@ $BuildDir = "build"
 # share. Taking the number the file was bumped TO instead would stamp this
 # build one ahead of the release built from the same starting file.
 #
-# It is NOT called for -test, -clean and the other actions, because a run that
-# produces no binary must not consume a version.
+# It is NOT called for -test, -clean and the other actions: those build
+# nothing, and a run that produces no binary must not consume a version.
 #
 # A named system Mutex keeps concurrent PowerShell builds from taking the same
 # number or corrupting the file.
 function Take-BuildNumber {
     if ($SkipBuildNumberBump) { return }
-    $mtx = [System.Threading.Mutex]::new($false, "Global\SPKBuildNumber")
+    $mtx = New-Object System.Threading.Mutex($false, "Global\SPKBuildNumber")
     try {
         $null = $mtx.WaitOne()
-        # Re-read under the lock to handle the TOCTOU window.
-        $lockedRaw = (Get-Content $BuildNumberFile -Raw -ErrorAction SilentlyContinue).Trim() -replace '[^0-9]', ''
-        $lockedNum = if ($lockedRaw) { [int]$lockedRaw } else { 0 }
-        $script:BuildNumber = $lockedNum
-        Set-Content $BuildNumberFile ($lockedNum + 1)
+        # Read again under the lock: another build may have taken a number since.
+        $script:BuildNumber = Read-BuildNumber
+        Set-Content $BuildNumberFile ($script:BuildNumber + 1)
     } finally {
         $mtx.ReleaseMutex()
         $mtx.Dispose()
     }
-    $script:FullVersion = "$Version.$script:BuildNumber"
-    $script:LDFlags = "-X ${Module}.version=$Version -X ${Module}.commit=$Commit -X ${Module}.buildNumber=$script:BuildNumber"
 }
 
 Write-Host "SPK Build Script" -ForegroundColor Cyan
@@ -145,78 +163,39 @@ Write-Host "========================"
 Write-Host "Version: $FullVersion"
 Write-Host "Commit:  $Commit"
 
-# -- Detect toolchain ------------------------------------------------
-
-# Find-Nfpm returns the nfpm executable: the one on PATH, or the one go install
-# leaves in GOBIN (GOPATH\bin by default), which is not always on PATH.
-function Find-Nfpm {
-    $cmd = Get-Command nfpm -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $gobin = (go env GOBIN)
-    if (-not $gobin) { $gobin = Join-Path (go env GOPATH) "bin" }
-    foreach ($name in "nfpm.exe", "nfpm") {
-        $cand = Join-Path $gobin $name
-        if (Test-Path $cand) { return $cand }
-    }
-    return $null
-}
-
-# nfpm (needed for -deb / -rpm packaging)
-$NfpmAvailable = $false
-$NfpmPath = Find-Nfpm
-if ($NfpmPath) {
-    $NfpmAvailable = $true
-    Write-Host "nfpm:    found ($NfpmPath)" -ForegroundColor Green
-} elseif ($deb.IsPresent -or $rpm.IsPresent) {
-    Write-Host "nfpm:    not found -- auto-installing..." -ForegroundColor Yellow
-    # The install's own output is kept, so a failure says why.
-    go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "nfpm:    auto-install failed" -ForegroundColor Red
-        Write-Host "         Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest" -ForegroundColor Yellow
-        exit 1
-    }
-    $NfpmPath = Find-Nfpm
-    if (-not $NfpmPath) {
-        Write-Host "nfpm:    installed, but not found in GOBIN or on PATH" -ForegroundColor Red
-        exit 1
-    }
-    $NfpmAvailable = $true
-    Write-Host "nfpm:    installed ($NfpmPath)" -ForegroundColor Green
-}
-
-# Zig (needed only for cross-compiling Linux/Darwin with pcap)
-$ZigAvailable = $false
-$ZigPath = Get-Command zig -ErrorAction SilentlyContinue
-if ($ZigPath) {
-    $ZigAvailable = $true
-    Write-Host "Zig:     found ($($ZigPath.Source))" -ForegroundColor Green
-} else {
-    Write-Host "Zig:     not found (Linux/Darwin cross-builds will not include pcap)" -ForegroundColor Yellow
-}
-
-# GCC (native fallback for Linux/Darwin)
-$gccNative = Get-Command gcc -ErrorAction SilentlyContinue
-
 Write-Host ""
 
-# Handle test/coverage/clean/testsmoke first
-# Helper: set up $TMP/spk test temp dir, returns original TEMP and the spk path.
+# -- Test helpers -----------------------------------------------------
+#
+# Suites run under a temp folder of their own, so a crashed test cannot leave
+# files in the system temp directory. Exit-TestTmp, at the top, removes it.
 function Enter-TestTmp {
-    $origTemp = $env:TEMP
-    $origTmp  = $env:TMP
-    $spkTmp   = Join-Path $origTemp "spk"
-    New-Item -ItemType Directory -Path $spkTmp -Force | Out-Null
-    $env:TEMP = $spkTmp
-    $env:TMP  = $spkTmp
-    return @{ OrigTemp = $origTemp; OrigTmp = $origTmp; SpkTmp = $spkTmp }
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) "${Binary}_$([System.IO.Path]::GetRandomFileName())"
+    New-Item -ItemType Directory -Path $path | Out-Null
+    $script:TestTmp = $path
+    $env:TEMP = $path
+    $env:TMP  = $path
 }
 
-# Helper: restore TEMP/TMP and clean up $TMP/spk.
-function Exit-TestTmp($saved) {
-    $env:TEMP = $saved.OrigTemp
-    $env:TMP  = $saved.OrigTmp
-    Remove-Item $saved.SpkTmp -Recurse -Force -ErrorAction SilentlyContinue
+# Invoke-Suite <label> <scriptblock> -- run one suite, and end the script if it
+# fails.
+function Invoke-Suite($label, [scriptblock]$body) {
+    Write-Host ""
+    Write-Host "$label..." -ForegroundColor Cyan
+    & $body
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "$label failed" -ForegroundColor Red
+        exit 1
+    }
+}
+
+# Invoke-Single <label> <scriptblock> -- an action that is one suite and no more.
+function Invoke-Single($label, [scriptblock]$body) {
+    Enter-TestTmp
+    Invoke-Suite $label $body
+    Write-Host ""
+    Write-Host "$label passed." -ForegroundColor Green
+    exit 0
 }
 
 # No-Suite: this project has no such suite. The flag is accepted so the same
@@ -228,96 +207,52 @@ function No-Suite($name) {
 
 if ($teste2e) { No-Suite "end-to-end" }
 
-if ($integration) {
-    Write-Host "Running integration tests..." -ForegroundColor Green
-    $saved = Enter-TestTmp
-    try {
-        go test -buildvcs=false -count=1 -timeout 300s ./tests/integration/
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Integration tests failed" -ForegroundColor Red
-            exit 1
-        }
-    } finally {
-        Exit-TestTmp $saved
-    }
-    Write-Host "Integration tests passed." -ForegroundColor Green
+if ($test) {
+    Write-Host "Sniffer tests are not included -- use -testsniffer for those."
+    $packages = & go list -buildvcs=false ./... | Where-Object { $_ -notlike '*/sniffer' }
+    Enter-TestTmp
+    Invoke-Suite "[1/2] Unit tests" { go test -buildvcs=false -count=1 $packages }
+    Invoke-Suite "[2/2] Fuzz seed corpus" { go test -buildvcs=false -count=1 -run '^Fuzz' $packages }
+    Write-Host ""
+    Write-Host "All tests passed." -ForegroundColor Green
     exit 0
 }
 
-if ($testsmoke) {
-    Write-Host "Running end-to-end smoke tests (tag: testsmoke)..." -ForegroundColor Green
-    $saved = Enter-TestTmp
-    try {
-        go test -buildvcs=false -count=1 -timeout 300s -tags testsmoke ./tests/smoke/
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Smoke tests failed!" -ForegroundColor Red
-            exit 1
-        }
-    } finally {
-        Exit-TestTmp $saved
-    }
-    exit 0
-}
+if ($integration) { Invoke-Single "Integration tests" { go test -buildvcs=false -count=1 -timeout 300s ./tests/integration/ } }
+if ($testsmoke) { Invoke-Single "Smoke tests" { go test -buildvcs=false -count=1 -timeout 300s -tags testsmoke ./tests/smoke/ } }
 
 if ($testscripts) {
-    Write-Host "Running build script tests..." -ForegroundColor Green
-    # No temp redirection here: the suite controls TEMP itself so it can check
-    # that the generated nfpm config does not outlive a run.
-    go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Build script tests failed" -ForegroundColor Red
-        exit 1
-    }
+    # No temp folder here: the suite controls TEMP itself so it can check that
+    # the generated nfpm config does not outlive a run.
+    Invoke-Suite "Build script tests" { go test -tags scripts -count=1 -timeout 900s ./tests/scripts/ }
+    Write-Host ""
     Write-Host "Build script tests passed." -ForegroundColor Green
-    exit 0
-}
-
-if ($test) {
-    Write-Host "Running unit tests + fuzz seed corpus (excluding sniffer -- use -testsniffer for those)..." -ForegroundColor Green
-    $packages = & go list -buildvcs=false ./... | Where-Object { $_ -notlike '*/sniffer' }
-    $saved = Enter-TestTmp
-    try {
-        go test -buildvcs=false -count=1 $packages
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Tests failed!" -ForegroundColor Red
-            exit 1
-        }
-        Write-Host ""
-        Write-Host "Running fuzz seed corpus..." -ForegroundColor Cyan
-        go test -buildvcs=false -count=1 -run "^Fuzz" $packages
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Fuzz seed corpus tests failed!" -ForegroundColor Red
-            exit 1
-        }
-    } finally {
-        Exit-TestTmp $saved
-    }
     exit 0
 }
 
 if ($testall) {
     Write-Host "Running all tests (smoke, unit+integration, fuzz, sniffer)..." -ForegroundColor Green
     Write-Host ""
-    $saved = Enter-TestTmp
+    Enter-TestTmp
     $failed = $false
     try {
         # Phase 1: smoke tests (requires SPK binary subprocess)
         Write-Host "[1/4] Smoke tests..." -ForegroundColor Cyan
         go test -buildvcs=false -count=1 -timeout 300s -tags testsmoke ./tests/smoke/
-        if ($LASTEXITCODE -ne 0) { $failed = $true; throw "Smoke tests failed" }
+        if ($LASTEXITCODE -ne 0) { throw "Smoke tests failed" }
 
         # Phase 2: unit + integration tests (pure Go, no binary or hardware needed)
         Write-Host ""
         Write-Host "[2/4] Unit + integration tests..." -ForegroundColor Cyan
         $unitPkgs = & go list -buildvcs=false ./... | Where-Object { $_ -notlike '*/sniffer' }
         go test -buildvcs=false -count=1 $unitPkgs
-        if ($LASTEXITCODE -ne 0) { $failed = $true; throw "Unit + integration tests failed" }
+        if ($LASTEXITCODE -ne 0) { throw "Unit + integration tests failed" }
 
         # Phase 3: fuzz seed corpus
         Write-Host ""
         Write-Host "[3/4] Fuzz seed corpus..." -ForegroundColor Cyan
         go test -buildvcs=false -count=1 -run "^Fuzz" $unitPkgs
-        if ($LASTEXITCODE -ne 0) { $failed = $true; throw "Fuzz seed corpus tests failed" }
+        if ($LASTEXITCODE -ne 0) { throw "Fuzz seed corpus tests failed" }
 
         # Phase 4: sniffer hardware tests (Npcap or WinDivert or both)
         Write-Host ""
@@ -335,17 +270,18 @@ if ($testall) {
             $runFilter = "TestSniffer"
             if ($npcapInstalled)     { $runFilter += "|TestPcap" }
             if ($windivertInstalled) { $runFilter += "|TestWinDivert" }
-            $snifferBin = Join-Path $saved.SpkTmp "spk_sniffer_test.exe"
+            $snifferBin = Join-Path $TestTmp "spk_sniffer_test.exe"
             go test -buildvcs=false -c -o $snifferBin ./internal/sniffer/
-            if ($LASTEXITCODE -ne 0) { $failed = $true; throw "Sniffer test binary failed to compile" }
+            if ($LASTEXITCODE -ne 0) { throw "Sniffer test binary failed to compile" }
             go test -buildvcs=false -count=1 -timeout 120s ./internal/sniffer/ -run $runFilter
-            if ($LASTEXITCODE -ne 0) { $failed = $true; throw "Sniffer tests failed" }
+            if ($LASTEXITCODE -ne 0) { throw "Sniffer tests failed" }
         }
     } catch {
+        $failed = $true
         Write-Host ""
         Write-Host "ERROR: $_" -ForegroundColor Red
     } finally {
-        Exit-TestTmp $saved
+        Exit-TestTmp
     }
     if ($failed) { exit 1 }
     Write-Host ""
@@ -375,12 +311,12 @@ if ($testsniffer) {
     if ($npcapInstalled)     { $runFilter += "|TestPcap" }
     if ($windivertInstalled) { $runFilter += "|TestWinDivert" }
 
-    $saved = Enter-TestTmp
+    Enter-TestTmp
     $snifferFailed = $false
     try {
         # Build the sniffer test binary first (verifies it compiles)
         Write-Host "Building sniffer test binary..." -ForegroundColor Cyan
-        $snifferBin = Join-Path $saved.SpkTmp "spk_sniffer_test.exe"
+        $snifferBin = Join-Path $TestTmp "spk_sniffer_test.exe"
         go test -buildvcs=false -c -o $snifferBin ./internal/sniffer/
         if ($LASTEXITCODE -ne 0) {
             Write-Host "ERROR: sniffer test binary failed to compile." -ForegroundColor Red
@@ -397,36 +333,30 @@ if ($testsniffer) {
             }
         }
     } finally {
-        Exit-TestTmp $saved
+        Exit-TestTmp
     }
     if ($snifferFailed) { exit 1 }
     exit 0
 }
 
 if ($coverage) {
-    Write-Host "Running tests with coverage (excluding sniffer -- use -testsniffer for those)..." -ForegroundColor Green
+    Write-Host "Sniffer tests are not included -- use -testsniffer for those."
     $packages = & go list -buildvcs=false ./... | Where-Object { $_ -notlike '*/sniffer' }
-    $saved = Enter-TestTmp
-    $coverFailed = $false
-    try {
-        go test -buildvcs=false $packages -coverprofile=coverage.out
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Tests failed!" -ForegroundColor Red
-            $coverFailed = $true
-        } else {
-            go tool cover -html=coverage.out -o coverage.html
-            Write-Host "Coverage report: coverage.html" -ForegroundColor Green
-        }
-    } finally {
-        Exit-TestTmp $saved
-    }
-    if ($coverFailed) { exit 1 }
+    # Quoted, because Windows PowerShell splits a bare -name=file.ext at the dot.
+    Enter-TestTmp
+    Invoke-Suite "Tests with coverage" { go test -buildvcs=false $packages "-coverprofile=coverage.out" }
+    Invoke-Suite "Coverage report" { go tool cover "-html=coverage.out" -o coverage.html }
+    Write-Host "Coverage report: coverage.html" -ForegroundColor Green
     exit 0
 }
 
 if ($clean) {
     Write-Host "Cleaning..." -ForegroundColor Yellow
-    Get-ChildItem -Path . -Filter "$Binary*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+    # The same names build.sh removes. "$Binary*" would also take unrelated files
+    # that only start with the project name.
+    Get-ChildItem -Path . -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $Binary -or $_.Name -eq "$Binary.exe" -or $_.Name -like "${Binary}_*" } |
+        Remove-Item -Force
     Remove-Item $BuildDir -Recurse -ErrorAction SilentlyContinue
     Remove-Item coverage.out -ErrorAction SilentlyContinue
     Remove-Item coverage.html -ErrorAction SilentlyContinue
@@ -434,34 +364,28 @@ if ($clean) {
     exit 0
 }
 
-# Wipe build directory
-if (Test-Path $BuildDir) {
-    Remove-Item $BuildDir -Recurse -Force
-}
-
 # Determine platforms to build
-$platforms = @()
-$osExplicit  = $windows.IsPresent -or $linux.IsPresent -or $darwin.IsPresent
+$osExplicit   = $windows.IsPresent -or $linux.IsPresent -or $darwin.IsPresent
 $archExplicit = $amd64.IsPresent -or $arm64.IsPresent
 
 if ($native) {
     # -native: this host only, whatever it is.
-    $nativeOS = (go env GOOS)
-    $nativeArch = (go env GOARCH)
-    if ($nativeOS -notin @("windows", "linux", "darwin")) {
-        Write-Host "Unsupported host platform: $nativeOS" -ForegroundColor Red
+    $hostOS = (go env GOOS)
+    $hostArch = (go env GOARCH)
+    if ($hostOS -notin @("windows", "linux", "darwin")) {
+        Write-Host "Unsupported host platform: $hostOS" -ForegroundColor Red
         exit 1
     }
-    if ($nativeArch -notin @("amd64", "arm64")) {
-        Write-Host "Unsupported host architecture: $nativeArch" -ForegroundColor Red
+    if ($hostArch -notin @("amd64", "arm64")) {
+        Write-Host "Unsupported host architecture: $hostArch" -ForegroundColor Red
         exit 1
     }
-    $selectedOS = @($nativeOS)
-    $selectedArch = @($nativeArch)
+    $selectedOS = @($hostOS)
+    $selectedArch = @($hostArch)
 } elseif ($all) {
     $selectedOS = @("windows", "linux", "darwin")
     $selectedArch = @("amd64", "arm64")
-} elseif ($osExplicit -and $archExplicit) {
+} elseif ($osExplicit) {
     $selectedOS = @()
     if ($windows.IsPresent) { $selectedOS += "windows" }
     if ($linux.IsPresent)   { $selectedOS += "linux" }
@@ -469,21 +393,14 @@ if ($native) {
     $selectedArch = @()
     if ($amd64.IsPresent) { $selectedArch += "amd64" }
     if ($arm64.IsPresent) { $selectedArch += "arm64" }
-} elseif ($osExplicit) {
-    $selectedOS = @()
-    if ($windows.IsPresent) { $selectedOS += "windows" }
-    if ($linux.IsPresent)   { $selectedOS += "linux" }
-    if ($darwin.IsPresent)  { $selectedOS += "darwin" }
-    $selectedArch = @("amd64", "arm64")
-} elseif ($amd64.IsPresent -and -not $arm64.IsPresent) {
+    # A platform with no architecture means every architecture.
+    if (-not $archExplicit) { $selectedArch = @("amd64", "arm64") }
+} elseif ($archExplicit) {
+    # An architecture with no platform means every platform.
     $selectedOS = @("windows", "linux", "darwin")
-    $selectedArch = @("amd64")
-} elseif ($arm64.IsPresent -and -not $amd64.IsPresent) {
-    $selectedOS = @("windows", "linux", "darwin")
-    $selectedArch = @("arm64")
-} elseif ($amd64.IsPresent -and $arm64.IsPresent) {
-    $selectedOS = @("windows", "linux", "darwin")
-    $selectedArch = @("amd64", "arm64")
+    $selectedArch = @()
+    if ($amd64.IsPresent) { $selectedArch += "amd64" }
+    if ($arm64.IsPresent) { $selectedArch += "arm64" }
 } else {
     # Default: windows+linux, amd64 only
     $selectedOS = @("windows", "linux")
@@ -491,19 +408,77 @@ if ($native) {
 }
 
 $extMap = @{ "windows" = ".exe"; "linux" = ""; "darwin" = "" }
-$dirMap = @{ "windows" = "windows"; "linux" = "linux"; "darwin" = "darwin" }
 
+$platforms = @()
 foreach ($os in $selectedOS) {
     foreach ($arch in $selectedArch) {
-        $platforms += @{ GOOS = $os; GOARCH = $arch; Ext = $extMap[$os]; Dir = $dirMap[$os] }
+        $platforms += @{ GOOS = $os; GOARCH = $arch; Ext = $extMap[$os]; Dir = $os }
     }
 }
 
 # A build is definitely happening now, so take the build number and leave the
 # next one in the file.
 Take-BuildNumber
+$FullVersion = "$Version.$BuildNumber"
+$LDFlags = "-X ${Module}.version=$Version -X ${Module}.commit=$Commit -X ${Module}.buildNumber=$BuildNumber -s -w"
+
+# Wipe build directory
+if (Test-Path $BuildDir) {
+    Remove-Item $BuildDir -Recurse -Force
+}
 
 Write-Host "Building $($platforms.Count) target(s)..." -ForegroundColor Green
+
+# Find-Nfpm returns the nfpm executable: the one on PATH, or the one go install
+# leaves in GOBIN (GOPATH\bin by default), which is not always on PATH.
+function Find-Nfpm {
+    $cmd = Get-Command nfpm -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $gobin = (go env GOBIN)
+    if (-not $gobin) { $gobin = Join-Path (go env GOPATH) "bin" }
+    foreach ($name in "nfpm.exe", "nfpm") {
+        $cand = Join-Path $gobin $name
+        if (Test-Path $cand) { return $cand }
+    }
+    return $null
+}
+
+# Zig (needed only for cross-compiling Linux/Darwin with pcap)
+$ZigAvailable = $false
+$ZigPath = Get-Command zig -ErrorAction SilentlyContinue
+if ($ZigPath) {
+    $ZigAvailable = $true
+    Write-Host "Zig:     found ($($ZigPath.Source))" -ForegroundColor Green
+} else {
+    Write-Host "Zig:     not found (Linux/Darwin cross-builds will not include pcap)" -ForegroundColor Yellow
+}
+
+# GCC (native fallback for Linux/Darwin)
+$gccNative = Get-Command gcc -ErrorAction SilentlyContinue
+
+# nfpm is needed only for -deb / -rpm packaging
+if ($deb -or $rpm) {
+    $NfpmPath = Find-Nfpm
+    if ($NfpmPath) {
+        Write-Host "nfpm: found ($NfpmPath)" -ForegroundColor Green
+    } else {
+        Write-Host "nfpm: not found -- auto-installing..." -ForegroundColor Yellow
+        # The install's own output is kept, so a failure says why.
+        go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "ERROR: nfpm auto-install failed" -ForegroundColor Red
+            Write-Host "  Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest" -ForegroundColor Yellow
+            exit 1
+        }
+        $NfpmPath = Find-Nfpm
+        if (-not $NfpmPath) {
+            Write-Host "ERROR: nfpm was installed but cannot be found in GOBIN or on PATH" -ForegroundColor Red
+            exit 1
+        }
+        Write-Host "nfpm: installed ($NfpmPath)" -ForegroundColor Green
+    }
+}
+Write-Host ""
 
 # Zig target triple map
 $zigTargetMap = @{
@@ -521,12 +496,8 @@ if (-not $hostGOOS) { $hostGOOS = "windows" }
 $hostGOARCH = (go env GOARCH 2>$null)
 if (-not $hostGOARCH) { $hostGOARCH = "amd64" }
 
-# Clear-GoEnv drops the per-target variables so they do not outlive the script
-# in the calling session, whichever way the script ends.
-function Clear-GoEnv {
-    Remove-Item Env:\GOOS, Env:\GOARCH, Env:\CGO_ENABLED, Env:\CC, `
-        Env:\CGO_CFLAGS, Env:\CGO_LDFLAGS -ErrorAction SilentlyContinue
-}
+# Linux binaries built by this run, for packaging.
+$LinuxBuilt = @()
 
 # -- Build function ---------------------------------------------------
 function Build-Target($p, [bool]$pcap, [string]$ccOverride) {
@@ -538,8 +509,6 @@ function Build-Target($p, [bool]$pcap, [string]$ccOverride) {
     $output = "$outDir/${Binary}_${versionSuffix}-$($p.GOOS)-$($p.GOARCH)$($p.Ext)"
     $env:GOOS = $p.GOOS
     $env:GOARCH = $p.GOARCH
-
-    $ldflags = "$LDFlags"
 
     if ($pcap) {
         if ($p.GOOS -eq "windows") {
@@ -562,7 +531,7 @@ function Build-Target($p, [bool]$pcap, [string]$ccOverride) {
         Write-Host "  Building $output..."
     }
 
-    $buildArgs = @("build", "-buildvcs=false", "-trimpath", "-ldflags", "$ldflags -s -w", "-o", $output, "./")
+    $buildArgs = @("build", "-buildvcs=false", "-trimpath", "-ldflags", $LDFlags, "-o", $output, "./")
 
     & go @buildArgs
     if ($LASTEXITCODE -ne 0) {
@@ -571,14 +540,16 @@ function Build-Target($p, [bool]$pcap, [string]$ccOverride) {
         if ($pcap) {
             Write-Host "ERROR: pcap build failed for $($p.GOOS)/$($p.GOARCH)" -ForegroundColor Red
         }
-        Clear-GoEnv
         # A compile error ends the run, as it does in build.sh. A partial build
         # that went on to report "Build complete" would be shipped as if whole.
         exit 1
     }
 
-    $origSize = (Get-Item $output).Length
-    Write-Host "    -> $([math]::Round($origSize/1MB, 2)) MB" -ForegroundColor White
+    $built = Get-Item $output
+    Write-Host "    -> $($built.Length) bytes"
+    if ($p.GOOS -eq "linux") {
+        $script:LinuxBuilt += @{ Path = $built.FullName; Arch = $p.GOARCH }
+    }
 }
 
 # -- nfpm packaging function -------------------------------------------
@@ -599,35 +570,35 @@ function Package-Nfpm([string]$binaryPath, [string]$goarch, [string]$format) {
 
     # Generate nfpm config in a temp file
     $nfpmYaml = @"
-name: spk
+name: $Binary
 arch: $pkgArch
 version: $FullVersion
-maintainer: Jack L. (Cpt-JackL) <https://jack-l.com>
-description: Secured Port Knock - SPA port knocking with ML-KEM post-quantum cryptography
-homepage: https://github.com/secured-port-knock/spk
+maintainer: "Jack L. (Cpt-JackL) <https://jack-l.com>"
+description: "Secured Port Knock - SPA port knocking with ML-KEM post-quantum cryptography"
+homepage: "https://github.com/secured-port-knock/spk"
 license: MIT
 contents:
   - src: $($binaryPath.Replace('\', '/'))
-    dst: /usr/bin/spk
+    dst: /usr/bin/$Binary
     file_info:
       mode: 0755
 "@
 
-    $tmpYaml = Join-Path $env:TEMP "nfpm_$(Get-Random).yaml"
+    # GetTempPath has a fallback for when TEMP is not set; $env:TEMP has none.
+    $tmpYaml = Join-Path ([System.IO.Path]::GetTempPath()) "nfpm_$(Get-Random).yaml"
     Set-Content -Path $tmpYaml -Value $nfpmYaml -Encoding UTF8
 
-    Write-Host "  Packaging $pkgFile..." -ForegroundColor Magenta
+    Write-Host "  Packaging $pkgFile..."
     & $NfpmPath pkg --config $tmpYaml --packager $format --target $pkgFile
     $exitCode = $LASTEXITCODE
     Remove-Item $tmpYaml -ErrorAction SilentlyContinue
 
     if ($exitCode -ne 0) {
         Write-Host "    FAILED: $pkgFile" -ForegroundColor Red
-        Clear-GoEnv
         exit 1
     }
     $size = (Get-Item $pkgFile).Length
-    Write-Host "    -> $([math]::Round($size/1KB, 1)) KB" -ForegroundColor Magenta
+    Write-Host "    -> $size bytes"
 }
 
 # -- Main build loop --------------------------------------------------
@@ -674,36 +645,32 @@ foreach ($p in $platforms) {
     }
 }
 
-# -- Package Linux binaries with nfpm if -deb or -rpm requested --------
-if ($NfpmAvailable -and ($deb.IsPresent -or $rpm.IsPresent)) {
+if ($deb -or $rpm) {
     Write-Host ""
-    Write-Host "Packaging Linux binaries..." -ForegroundColor Magenta
+    Write-Host "Packaging Linux binaries..."
 
-    # Collect linux binaries -- match full filename like spk_1.0.0.60p-linux-amd64
-    # (Cannot use $_.Extension: PowerShell treats the last dot-segment as extension,
-    # so a versioned name like spk_1.0.0.60p-linux-amd64 has Extension '.60p-linux-amd64'.)
-    $linuxBinaries = Get-ChildItem "$BuildDir/linux" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^spk_.*-linux-(amd64|arm64)$' }
-
-    foreach ($bin in $linuxBinaries) {
-        # Extract arch from filename: spk_1.0.0.52p-linux-amd64
-        if ($bin.Name -match '-linux-(amd64|arm64)$') {
-            $arch = $Matches[1]
-            if ($deb.IsPresent) {
-                Package-Nfpm $bin.FullName $arch "deb"
-            }
-            if ($rpm.IsPresent) {
-                Package-Nfpm $bin.FullName $arch "rpm"
-            }
-        }
+    foreach ($bin in $LinuxBuilt) {
+        if ($deb) { Package-Nfpm $bin.Path $bin.Arch "deb" }
+        if ($rpm) { Package-Nfpm $bin.Path $bin.Arch "rpm" }
     }
 }
-
-# Reset environment
-Clear-GoEnv
 
 Write-Host ""
 Write-Host "Build complete. Output in $BuildDir/" -ForegroundColor Green
 Get-ChildItem $BuildDir -Recurse -File | ForEach-Object {
     Write-Host "  $($_.FullName.Replace((Get-Location).Path + '\', ''))"
+}
+} catch {
+    # Without this an unexpected error would end the script with exit code 0,
+    # and a build that stopped half way would pass for a good one.
+    Write-Host "ERROR: $_" -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage
+    exit 1
+} finally {
+    Exit-TestTmp
+    foreach ($name in $savedEnv.Keys) {
+        Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
+        if ($null -ne $savedEnv[$name]) { Set-Item "Env:\$name" $savedEnv[$name] }
+    }
+    Pop-Location
 }
