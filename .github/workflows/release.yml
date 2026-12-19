@@ -242,6 +242,9 @@ jobs:
           echo "nfpm will be installed next"
 
       - name: Install tools (libpcap headers for native amd64 pcap, nfpm for packages)
+        env:
+          # These tools can need a newer Go than this project uses.
+          GOTOOLCHAIN: auto
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libpcap-dev
