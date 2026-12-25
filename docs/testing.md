@@ -256,7 +256,8 @@ The project uses three GitHub Actions workflows. For build and release workflow 
 
 ### CI Workflow (`.github/workflows/ci.yml`)
 
-Runs on pushes and pull requests to `main`, `master` and `dev`, or by hand.
+Runs on pushes and pull requests to `main`, `master` and `dev`, or by hand. A change
+to documentation alone does not start it.
 
 | Job | Platform(s) | Description |
 |---|---|---|

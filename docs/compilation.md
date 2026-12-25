@@ -268,7 +268,7 @@ The CI workflow (`.github/workflows/ci.yml`) is documented in [testing.md](testi
 
 ### Build Workflow (`.github/workflows/build.yml`)
 
-Runs on pushes to `main`, `master` and `dev`, or by hand. Verifies build script correctness across all platforms and architectures, both with and without zig, and checks the contents of the Linux packages.
+Runs on pushes to `main`, `master` and `dev`, or by hand; a change to documentation alone does not start it. Verifies build script correctness across all platforms and architectures, both with and without zig, and checks the contents of the Linux packages.
 
 | Job | Runner | Description |
 |---|---|---|
